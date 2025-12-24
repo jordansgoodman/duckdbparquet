@@ -2,115 +2,111 @@ import argparse
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor
-from functools import partial
 
 import duckdb
 
+DATE_START = "2020-01-01"
+DATE_END = "2025-01-01"
 
-def gen_dataset(file_num, rows):
-    lower_bound = "2020-01-01"
-    upper_bound = "2025-01-01"
 
-    base_dir = os.getcwd()
-    output_dir = os.path.join(base_dir, "volumes", "data")
-    os.makedirs(output_dir, exist_ok=True)
+def resolve_output_dir() -> str:
+    base = os.getcwd()
+    path = os.path.join(base, "volumes", "data")
+    os.makedirs(path, exist_ok=True)
+    return path
 
-    output_path = os.path.join(output_dir, f"ds_{rows}_rows_file_{file_num}.parquet")
+
+def build_output_path(output_dir: str, rows: int, shard_id: int) -> str:
+    return os.path.join(output_dir, f"synthetic_{rows}_rows_part_{shard_id}.parquet")
+
+
+def write_parquet_shard(shard_id: int, rows: int) -> str:
+    output_dir = resolve_output_dir()
+    output_path = build_output_path(output_dir, rows, shard_id)
 
     con = duckdb.connect(database=":memory:")
 
-    con.execute(f"""
+    sql = f"""
         COPY (
             SELECT
-                  t.row_id
-                , cast(uuid() as varchar(30)) AS txn_key
-                , date '{lower_bound}'
-                  + (random() * (date_diff('day', date '{lower_bound}', date '{upper_bound}')))::int AS rand_dt
-                , round(random() * 100, 2) AS rand_val
-                , substr(
-                      'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-                      1,
-                      1 + (random() * 25)::int
-                  ) AS rand_str
-                , (random() * 1000000)::int AS rand_int
-                , random() < 0.5 AS rand_bool
-                , ['Option A', 'Option B', 'Option C', 'Option D'][1 + (random() * 3)::int] AS rand_category
-                , round(random() * 10000 - 5000, 2) AS rand_balance
-                , cast(now() - interval (random() * 365) day AS timestamp) AS rand_timestamp
-            FROM generate_series(1, {rows}) t(row_id)
+                g.row_id,
+                uuid()::VARCHAR AS txn_key,
+                DATE '{DATE_START}'
+                    + CAST(
+                        random() * date_diff('day', DATE '{DATE_START}', DATE '{DATE_END}')
+                      AS INTEGER
+                      ) AS event_date,
+                round(random() * 100, 2) AS metric_value,
+                substr(
+                    'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+                    1,
+                    CAST(1 + random() * 25 AS INTEGER)
+                ) AS random_text,
+                CAST(random() * 1_000_000 AS INTEGER) AS random_int,
+                random() < 0.5 AS flag,
+                ['Option A', 'Option B', 'Option C', 'Option D'][
+                    CAST(1 + random() * 3 AS INTEGER)
+                ] AS category,
+                round(random() * 10000 - 5000, 2) AS balance,
+                CAST(now() - INTERVAL (random() * 365) DAY AS TIMESTAMP) AS created_ts
+            FROM generate_series(1, {rows}) AS g(row_id)
         )
         TO '{output_path}'
-        (FORMAT 'parquet', COMPRESSION 'zstd', ROW_GROUP_SIZE 122880)
-    """)
+        (
+            FORMAT PARQUET,
+            COMPRESSION ZSTD,
+            ROW_GROUP_SIZE 122880
+        )
+    """
 
+    con.execute(sql)
     con.close()
 
-    print(f"Completed file {file_num}: {output_path}")
+    print(f"[shard {shard_id}] written -> {output_path}")
     return output_path
 
 
-def main(num_files, max_workers, rows_per_file):
-    start_time = time.time()
-
+def generate_dataset(shards: int, rows_per_shard: int, workers: int):
     print(
-        f"Generating {num_files} files with {rows_per_file:,} rows each using {max_workers} workers..."
+        f"Starting generation: {shards} shards × {rows_per_shard:,} rows "
+        f"({workers} workers)"
     )
 
-    # Create partial function with rows fixed
-    gen_func = partial(gen_dataset, rows=rows_per_file)
+    start = time.time()
 
-    # Generate files in parallel
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        output_paths = list(executor.map(gen_func, range(1, num_files + 1)))
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        results = list(
+            pool.map(
+                lambda i: write_parquet_shard(i, rows_per_shard),
+                range(1, shards + 1),
+            )
+        )
 
-    elapsed_time = time.time() - start_time
+    elapsed = time.time() - start
+    total_bytes = sum(os.path.getsize(p) for p in results)
+    total_gb = total_bytes / (1024**3)
 
-    # Calculate total size
-    total_size_bytes = sum(os.path.getsize(path) for path in output_paths)
-    total_size_gb = total_size_bytes / (1024**3)
+    print("\n" + "=" * 60)
+    print(f"Shards written : {shards}")
+    print(f"Total rows    : {shards * rows_per_shard:,}")
+    print(f"Elapsed time  : {elapsed:.2f}s")
+    print(f"Total size   : {total_gb:.2f} GB")
+    print(f"Throughput   : {elapsed / total_gb:.2f} sec / GB")
+    print("=" * 60)
 
-    # Calculate speed per GB
-    speed_per_gb = elapsed_time / total_size_gb if total_size_gb > 0 else 0
 
-    print(f"\n{'=' * 60}")
-    print(f"Total files: {num_files}")
-    print(f"Total rows: {num_files * rows_per_file:,}")
-    print(f"Total time: {elapsed_time:.2f} seconds")
-    print(f"Total size: {total_size_gb:.2f} GB")
-    print(f"Write speed: {speed_per_gb:.2f} seconds per GB")
-    print(f"{'=' * 60}")
+def parse_args():
+    parser = argparse.ArgumentParser(description="Synthetic Parquet generator")
+    parser.add_argument("--num-files", type=int, default=5)
+    parser.add_argument("--rows-per-file", type=int, default=50_000_000)
+    parser.add_argument("--max-workers", type=int, default=8)
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Generate random parquet files in parallel"
+    args = parse_args()
+    generate_dataset(
+        shards=args.num_files,
+        rows_per_shard=args.rows_per_file,
+        workers=args.max_workers,
     )
-    parser.add_argument(
-        "--num-files",
-        type=int,
-        default=5,
-        help="Number of files to generate (default: 5)",
-    )
-    parser.add_argument(
-        "--max-workers",
-        type=int,
-        default=10,
-        help="Number of parallel workers (default: 10)",
-    )
-    parser.add_argument(
-        "--rows-per-file",
-        type=int,
-        default=50_000_000,
-        help="Rows per file (default: 50,000,000)",
-    )
-
-    args = parser.parse_args()
-
-    main(
-        num_files=args.num_files,
-        max_workers=args.max_workers,
-        rows_per_file=args.rows_per_file,
-    )
-
-# uv run gen_data.py --num-files 10
-# uv run gen_data.py --num-files 375 -- gets you over 1 tb
