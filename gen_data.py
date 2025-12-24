@@ -66,6 +66,11 @@ def write_parquet_shard(shard_id: int, rows: int) -> str:
     return output_path
 
 
+def shard_worker(args):
+    shard_id, rows = args
+    return write_parquet_shard(shard_id, rows)
+
+
 def generate_dataset(shards: int, rows_per_shard: int, workers: int):
     print(
         f"Starting generation: {shards} shards × {rows_per_shard:,} rows "
@@ -74,13 +79,10 @@ def generate_dataset(shards: int, rows_per_shard: int, workers: int):
 
     start = time.time()
 
+    tasks = [(i, rows_per_shard) for i in range(1, shards + 1)]
+
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        results = list(
-            pool.map(
-                lambda i: write_parquet_shard(i, rows_per_shard),
-                range(1, shards + 1),
-            )
-        )
+        results = list(pool.map(shard_worker, tasks))
 
     elapsed = time.time() - start
     total_bytes = sum(os.path.getsize(p) for p in results)
